@@ -23,7 +23,7 @@ import pygame
 # --------------------------------------------------------------------------- #
 W, H = 1280, 720
 FPS = 60
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 C_BG = (3, 5, 8)
 C_ECHO = (92, 232, 214)
@@ -950,30 +950,46 @@ class Player:
             ay -= 1.0
         if keys[pygame.K_s] or keys[pygame.K_DOWN]:
             ay += 1.0
-        if ax or ay:
-            n = math.hypot(ax, ay)
-            ax, ay = ax / n, ay / n
-            if ax:
-                self.face = 1.0 if ax > 0 else -1.0
 
         exhausted = self.breath <= 0.12
         accel = 1600.0 if exhausted else 2300.0
         top = 165.0 if exhausted else 262.0
 
-        self.vx += ax * accel * dt
-        self.vy += ay * accel * dt
-        damp = math.exp(-3.1 * dt)
-        self.vx *= damp
-        self.vy *= damp
-
         if self.dash_t > 0:
             self.dash_t -= dt
-        else:
+        elif ax or ay:
+            n = math.hypot(ax, ay)
+            ax, ay = ax / n, ay / n
+            if ax:
+                self.face = 1.0 if ax > 0 else -1.0
+            self.vx += ax * accel * dt
+            self.vy += ay * accel * dt
+            damp = math.exp(-3.1 * dt)
+            self.vx *= damp
+            self.vy *= damp
             sp = math.hypot(self.vx, self.vy)
             if sp > top:
                 k = top / sp
                 self.vx *= k
                 self.vy *= k
+        else:
+            # mouse steering: chase the cursor and settle onto it
+            mx, my = game.mouse
+            dx, dy = mx - self.x, my - self.y
+            d = math.hypot(dx, dy)
+            if d > 1.5:
+                nx, ny = dx / d, dy / d
+                self.face = 1.0 if nx >= 0 else -1.0
+                want = min(top, d * 4.4)
+                if d < 10:
+                    want *= d / 10.0
+                f = 1.0 - math.exp(-7.5 * dt)
+                self.vx += (nx * want - self.vx) * f
+                self.vy += (ny * want - self.vy) * f
+            else:
+                damp = math.exp(-9.0 * dt)
+                self.vx *= damp
+                self.vy *= damp
 
         self.dash_cd = max(0.0, self.dash_cd - dt)
         self.bump_cd = max(0.0, self.bump_cd - dt)
@@ -1042,6 +1058,11 @@ class Player:
             return
         dx, dy = self.vx, self.vy
         d = math.hypot(dx, dy)
+        mx, my = game.mouse
+        mdx, mdy = mx - self.x, my - self.y
+        md = math.hypot(mdx, mdy)
+        if md > 18 and (d < 8 or game.mouse_idle < 0.9):
+            dx, dy, d = mdx, mdy, md
         if d < 20:
             dx, dy = self.face, 0.0
             d = 1.0
@@ -1135,6 +1156,11 @@ class Game:
         self.boss = None
         self.spikes = []
         self.hint_t = 0.0
+        self.mouse = (W // 2, H // 2)
+        self.mouse_idle = 0.0
+        self.mouse_fire = False
+        self.mouse_dash = False
+        self.pulse_cd = 0.0
 
     # -- assets ------------------------------------------------------------
     @staticmethod
@@ -1175,6 +1201,7 @@ class Game:
         self.boss_timer = 0.0
         self.flash_t = 0.0
         self.bar_flash = 0.0
+        self.pulse_cd = 0.0
         self.killer = None
         self.shake = 0.0
         self.heart_timer = 0.6
@@ -1355,6 +1382,18 @@ class Game:
         elif self.state == STATE_WIN:
             self.start_run()
 
+    def on_click(self, button):
+        if button == 1:
+            if self.state == STATE_PLAY:
+                self.mouse_fire = True
+                self.emit_pulse()
+            else:
+                self.on_space()
+        elif button == 3:
+            self.mouse_dash = True
+            if self.state == STATE_PLAY:
+                self.player.dash(self)
+
     def toggle_mute(self):
         self.muted = not self.muted
         try:
@@ -1368,10 +1407,14 @@ class Game:
     def emit_pulse(self):
         if self.state != STATE_PLAY:
             return
+        if self.pulse_cd > 0:
+            return
         if self.player.breath < PULSE_COST:
             self.audio.play("empty", 0.3)
             self.bar_flash = 0.45
+            self.pulse_cd = 0.3
             return
+        self.pulse_cd = 0.34
         self.player.breath = clamp(self.player.breath - PULSE_COST, 0, 1)
         self.pulses.append(Pulse(self.player.x, self.player.y))
         self.audio.play("ping", 0.85)
@@ -1397,6 +1440,8 @@ class Game:
         self.flash_t = max(0.0, self.flash_t - dt)
         self.bar_flash = max(0.0, self.bar_flash - dt)
         self.hint_t = max(0.0, self.hint_t - dt)
+        self.pulse_cd = max(0.0, self.pulse_cd - dt)
+        self.mouse_idle += dt
         for p in self.pulses:
             p.update(dt)
         if self.state == STATE_PLAY:
@@ -1430,6 +1475,10 @@ class Game:
 
     def _update_play(self, dt, keys):
         self.player.update(dt, keys, self)
+        if self.mouse_fire:
+            self.emit_pulse()
+        if self.mouse_dash:
+            self.player.dash(self)
         if keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]:
             self.player.dash(self)
 
@@ -1587,6 +1636,22 @@ class Game:
         elif self.state == STATE_WIN:
             self._draw_win(surf)
 
+        self._draw_reticle(surf)
+
+    def _draw_reticle(self, surf):
+        mx, my = self.mouse
+        mx = int(clamp(mx, 2, W - 3))
+        my = int(clamp(my, 2, H - 3))
+        if self.state == STATE_PLAY and self.player.breath < PULSE_COST:
+            col = dim(C_BLOOD, 0.85)
+        else:
+            col = dim(C_ECHO, 0.55 if self.state == STATE_PLAY else 0.35)
+        pygame.draw.circle(surf, col, (mx, my), 9, 1)
+        pygame.draw.circle(surf, col, (mx, my), 1)
+        for dx, dy in ((-14, 0), (14, 0), (0, -14), (0, 14)):
+            pygame.draw.line(surf, dim(col, 0.6), (mx + dx, my + dy),
+                             (mx + dx * 4 // 9, my + dy * 4 // 9), 1)
+
     def _draw_world(self, surf, ox, oy):
         for p in self.plankton:
             p.draw(surf, ox, oy, self.t)
@@ -1674,7 +1739,7 @@ class Game:
         mark = bx + int(bw * PULSE_COST)
         pygame.draw.line(surf, dim(C_UI, 0.45), (mark, by - 2), (mark, by + bh + 2), 1)
 
-        hint = self.font_xs.render("SPACE PULSE   SHIFT DASH", False, dim(C_UI, 0.5))
+        hint = self.font_xs.render("LMB PULSE   RMB DASH", False, dim(C_UI, 0.5))
         surf.blit(hint, (W - 30 - hint.get_width(), H - 40))
 
         if low and self.state == STATE_PLAY:
@@ -1710,13 +1775,14 @@ class Game:
         surf.blit(tag, (cx - tag.get_width() // 2, 334))
 
         press_a = 0.40 + 0.60 * abs(math.sin(self.t * 2.1))
-        press = self.font_s.render("PRESS SPACE TO DIVE", False, dim(C_UI, press_a))
+        press = self.font_s.render("CLICK OR SPACE TO DIVE", False, dim(C_UI, press_a))
         surf.blit(press, (cx - press.get_width() // 2, 378))
 
         lines = [
-            "WASD / ARROWS   SWIM",
-            "SPACE   ECHO PULSE",
-            "SHIFT   SILENT DASH",
+            "MOUSE   SWIM TOWARD THE CURSOR",
+            "LMB     ECHO PULSE",
+            "RMB     SILENT DASH",
+            "WASD SPACE SHIFT   BACKUP CONTROLS",
             "M       MUTE",
             "ESC     QUIT",
         ]
@@ -1759,9 +1825,9 @@ class Game:
         surf.blit(best, (W // 2 - best.get_width() // 2, 386))
 
         again_a = 0.40 + 0.60 * abs(math.sin(self.t * 2.1))
-        again = self.font_s.render("SPACE   RETRY DEPTH %d" % self.level, False, dim(C_UI, again_a))
+        again = self.font_s.render("CLICK   RETRY DEPTH %d" % self.level, False, dim(C_UI, again_a))
         surf.blit(again, (W // 2 - again.get_width() // 2, 480))
-        restart = self.font_xs.render("R   RESTART RUN", False, dim(C_UI, 0.6))
+        restart = self.font_xs.render("SPACE RETRY   R RESTART RUN", False, dim(C_UI, 0.6))
         surf.blit(restart, (W // 2 - restart.get_width() // 2, 516))
         quit_line = self.font_xs.render("ESC   QUIT", False, dim(C_UI, 0.45))
         surf.blit(quit_line, (W // 2 - quit_line.get_width() // 2, 544))
@@ -1814,7 +1880,7 @@ class Game:
         surf.blit(best, (W // 2 - best.get_width() // 2, 392))
 
         again_a = 0.40 + 0.60 * abs(math.sin(self.t * 2.1))
-        again = self.font_s.render("SPACE   DIVE AGAIN", False, dim(C_UI, again_a))
+        again = self.font_s.render("CLICK   DIVE AGAIN", False, dim(C_UI, again_a))
         surf.blit(again, (W // 2 - again.get_width() // 2, 488))
         quit_line = self.font_xs.render("ESC   QUIT", False, dim(C_UI, 0.45))
         surf.blit(quit_line, (W // 2 - quit_line.get_width() // 2, 534))
@@ -1846,10 +1912,16 @@ def run():
     pygame.display.set_caption("ECHO - the dark listens")
     game = Game(screen)
     pygame.display.set_icon(game.make_icon())
+    pygame.mouse.set_visible(False)
     clock = pygame.time.Clock()
+    focus_lost = getattr(pygame, "WINDOWFOCUSLOST", -1)
     running = True
     while running:
         dt = min(0.05, clock.tick(FPS) / 1000.0)
+        pos = pygame.mouse.get_pos()
+        if pos != game.mouse:
+            game.mouse = pos
+            game.mouse_idle = 0.0
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 running = False
@@ -1862,9 +1934,23 @@ def run():
                     game.start_run()
                 elif e.key == pygame.K_m:
                     game.toggle_mute()
+            elif e.type == pygame.MOUSEMOTION:
+                game.mouse = e.pos
+                game.mouse_idle = 0.0
+            elif e.type == pygame.MOUSEBUTTONDOWN:
+                game.on_click(e.button)
+            elif e.type == pygame.MOUSEBUTTONUP:
+                if e.button == 1:
+                    game.mouse_fire = False
+                elif e.button == 3:
+                    game.mouse_dash = False
+            elif e.type == focus_lost:
+                game.mouse_fire = False
+                game.mouse_dash = False
         game.update(dt, pygame.key.get_pressed())
         game.draw()
         pygame.display.flip()
+    pygame.mouse.set_visible(True)
     if int(game.score) > game.best:
         game.best = int(game.score)
         save_best(game.best)
@@ -1898,7 +1984,31 @@ def selftest(frames=1800):
     states = set()
     rng = random.Random(3)
 
+    # 0. mouse controls
+    game.start_run()
+    game.rocks.clear()
+    start_x = game.player.x
+    game.mouse = (int(start_x + 230), int(game.player.y))
+    game.mouse_idle = 0.0
+    _step(game, 0.8)
+    assert game.player.x > start_x + 120, "mouse steering failed"
+    game.player.breath = 1.0
+    game.pulse_cd = 0.0
+    pulses = len(game.pulses)
+    game.on_click(1)
+    assert len(game.pulses) == pulses + 1, "LMB pulse failed"
+    game.player.vx = game.player.vy = 0.0
+    game.player.dash_cd = 0.0
+    game.mouse_idle = 0.0
+    game.on_click(3)
+    assert game.player.dash_cd > 0 and game.player.vx > 300, "RMB dash failed"
+    game.mouse_fire = game.mouse_dash = False
+    game.state = STATE_TITLE
+    game.on_click(1)
+    assert game.state == STATE_PLAY and game.level == 1, "click-to-start failed"
+
     # 1. plain play + guaranteed death
+    game.start_run()
     states.add(game.state)
     keys = _KeyState((pygame.K_d, pygame.K_w))
     _step(game, 3.0, keys, pulse_every=120)
