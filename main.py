@@ -509,11 +509,12 @@ class Plankton:
 
     def draw(self, surf, ox=0, oy=0, t=0.0):
         pulse = 0.5 + 0.5 * math.sin(t * 2.4 + self.phase)
-        a = max(self.lit, 0.055 + 0.035 * pulse)
+        a = max(self.lit, 0.095 + 0.04 * pulse)
         x, y = self.x + ox, self.y + oy
-        pygame.draw.circle(surf, dim(C_PLANK, a * 0.22), (int(x), int(y)), 13)
-        pygame.draw.circle(surf, dim(C_PLANK, a * 0.50), (int(x), int(y)), 6)
-        pygame.draw.circle(surf, dim(C_PLANK, a), (int(x), int(y)), max(1, int(self.r * 0.8)))
+        if self.lit > 0.03:
+            pygame.draw.circle(surf, dim(C_PLANK, self.lit * 0.30), (int(x), int(y)), 13)
+            pygame.draw.circle(surf, dim(C_PLANK, self.lit * 0.60), (int(x), int(y)), 6)
+        pygame.draw.circle(surf, dim(C_PLANK, a), (int(x), int(y)), max(1, int(self.r * 0.65)))
 
 
 class Hunter:
