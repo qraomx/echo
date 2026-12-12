@@ -23,7 +23,7 @@ import pygame
 # --------------------------------------------------------------------------- #
 W, H = 1280, 720
 FPS = 60
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 C_BG = (3, 5, 8)
 C_ECHO = (92, 232, 214)
@@ -46,17 +46,30 @@ DASH_CD = 0.9
 
 REGEN_IDLE = 0.115
 REGEN_MOVE = 0.028
-DEPTH_TIME = 32.0
 
 MAX_HUNTERS = 8
-PLANKTON_TARGET = 26
 
 STATE_TITLE = "title"
 STATE_PLAY = "play"
 STATE_DYING = "dying"
 STATE_DEAD = "dead"
+STATE_LEVEL = "level"
+STATE_BOSS_DOWN = "bossdown"
+STATE_WIN = "win"
 
 TITLE = "ECHO"
+
+# Five dives. Levels 1-4 ask for plankton and survival, level 5 is the boss.
+LEVELS = [
+    dict(name="THE SHELF", quota=9, hunters=("listener",), boss=False),
+    dict(name="THE GULLY", quota=12, hunters=("listener", "dasher"), boss=False),
+    dict(name="THE MAW", quota=15, hunters=("listener", "dasher", "listener"), boss=False),
+    dict(name="THE PIT", quota=18, hunters=("dasher", "listener", "dasher", "listener"), boss=False),
+    dict(name="LEVIATHAN", quota=0, hunters=("listener",), boss=True),
+]
+BOSS_HP = 3
+BOSS_PLANKTON = 6
+
 
 
 def clamp(v, lo, hi):
@@ -338,6 +351,53 @@ def synth_empty():
     return _to_sound(out, 0.25)
 
 
+def synth_roar():
+    n = int(SR * 1.1)
+    out = []
+    phase = 0.0
+    for i in range(n):
+        t = i / n
+        f = lerp(74.0, 36.0, t ** 0.8)
+        phase += 2 * math.pi * f / SR
+        env = min(1.0, t * 14.0) * (1.0 - t) ** 0.8
+        saw = ((phase / (2 * math.pi)) % 1.0) * 2.0 - 1.0
+        s = saw * 0.55 + math.sin(phase * 0.5) * 0.35 + random.uniform(-1, 1) * 0.10
+        out.append(s * env)
+    return _to_sound(out, 0.65)
+
+
+def synth_shatter():
+    n = int(SR * 0.75)
+    out = []
+    phase = 0.0
+    for i in range(n):
+        t = i / n
+        phase += 2 * math.pi * lerp(1250, 420, t) / SR
+        env = math.exp(-4.5 * t)
+        s = math.sin(phase) * 0.35 + random.uniform(-1, 1) * 0.75 * math.exp(-9.0 * t)
+        out.append(s * env)
+    return _to_sound(out, 0.65)
+
+
+def synth_win():
+    total = int(SR * 1.9)
+    out = [0.0] * total
+    for freq, start, dur in ((392.0, 0.0, 0.36), (523.25, 0.20, 0.36),
+                             (659.25, 0.40, 0.36), (783.99, 0.60, 1.1)):
+        n = int(SR * dur)
+        phase = 0.0
+        for i in range(n):
+            t = i / n
+            phase += 2 * math.pi * freq / SR
+            env = min(1.0, t * 26.0) * (1.0 - t) ** 1.4
+            s = (math.sin(phase) + 0.32 * math.sin(phase * 2.0)) * env
+            idx = int(start * SR) + i
+            if idx < total:
+                out[idx] += s * 0.42
+    return _to_sound(out, 0.55)
+
+
+
 class Audio:
     def __init__(self):
         self.ok = pygame.mixer.get_init() is not None
@@ -356,6 +416,9 @@ class Audio:
                 "depth": synth_depth(),
                 "thud": synth_thud(),
                 "empty": synth_empty(),
+                "roar": synth_roar(),
+                "shatter": synth_shatter(),
+                "win": synth_win(),
             }
             drone = self.sounds.get("drone")
             if drone:
@@ -638,6 +701,233 @@ class Hunter:
                                     int(nose[1] - sa * 4 + ca * s * 0.4)), 2)
 
 
+class Spike:
+    """A crystal fang. Lure the Leviathan into it to break it."""
+
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+        self.r = 26.0
+        self.alive = True
+        self.lit = 0.0
+        self.hit = 0.0
+        self.tris = []
+        for i in range(3):
+            ang = i / 3 * math.tau + random.uniform(-0.35, 0.35)
+            tip = (x + math.cos(ang) * self.r * 1.15, y + math.sin(ang) * self.r * 1.15)
+            b1 = (x + math.cos(ang + 1.85) * self.r * 0.5,
+                  y + math.sin(ang + 1.85) * self.r * 0.5)
+            b2 = (x + math.cos(ang - 1.85) * self.r * 0.5,
+                  y + math.sin(ang - 1.85) * self.r * 0.5)
+            self.tris.append((tip, b1, b2))
+
+    def update(self, dt):
+        if self.lit > 0:
+            self.lit = max(0.0, self.lit - dt / REVEAL_TIME)
+        if self.hit > 0:
+            self.hit = max(0.0, self.hit - dt / 1.2)
+
+    def draw(self, surf, ox=0, oy=0):
+        if self.alive:
+            a = self.lit
+            if a <= 0.02:
+                return
+            pygame.draw.circle(surf, dim((120, 100, 200), a * 0.18),
+                               (int(self.x + ox), int(self.y + oy)), 34)
+            for tip, b1, b2 in self.tris:
+                pts = [(tip[0] + ox, tip[1] + oy),
+                       (b1[0] + ox, b1[1] + oy),
+                       (b2[0] + ox, b2[1] + oy)]
+                pygame.draw.polygon(surf, (16, 13, 32), pts)
+                pygame.draw.polygon(surf, dim((48, 38, 100), a), pts)
+                pygame.draw.polygon(surf, dim((196, 180, 255), a), pts, 2)
+                pygame.draw.circle(surf, dim((220, 210, 255), a * 0.8),
+                                   (int(tip[0] + ox), int(tip[1] + oy)), 2)
+        elif self.hit > 0:
+            a = self.hit
+            pygame.draw.circle(surf, dim((150, 130, 220), a * 0.45),
+                               (int(self.x + ox), int(self.y + oy)), int(self.r * 0.9), 1)
+            for tip, b1, b2 in self.tris:
+                pts = [(tip[0] + ox, tip[1] + oy),
+                       (b1[0] + ox, b1[1] + oy),
+                       (b2[0] + ox, b2[1] + oy)]
+                pygame.draw.polygon(surf, dim((90, 70, 140), a * 0.5), pts, 1)
+
+
+class Leviathan:
+    """Blind boss. Every pulse tells it where to charge - and spikes hurt it."""
+
+    def __init__(self, x, y, hp=BOSS_HP):
+        self.x, self.y = x, y
+        self.r = 44.0
+        self.hp = hp
+        self.state = "roam"
+        self.timer = 0.0
+        self.tx, self.ty = x, y
+        self.dx, self.dy = 1.0, 0.0
+        self.angle = 0.0
+        self.speed = 0.0
+        self.charge_t = 0.0
+        self.lit = 0.0
+        self.hitflash = 0.0
+        self.phase = random.uniform(0, math.tau)
+
+    def segments(self):
+        out = []
+        dirx, diry = math.cos(self.angle), math.sin(self.angle)
+        for i in range(7):
+            out.append((self.x - dirx * self.r * 0.5 * i,
+                        self.y - diry * self.r * 0.5 * i,
+                        self.r * (0.96 - i * 0.095)))
+        return out
+
+    def hits_player(self, px, py, pr):
+        for sx, sy, sr in self.segments():
+            if dist(sx, sy, px, py) < sr * 0.66 + pr:
+                return True
+        return False
+
+    def hear(self, x, y):
+        if self.hp <= 0 or self.state in ("charge", "stun", "dead"):
+            return False
+        self.tx, self.ty = x, y
+        self.state = "windup"
+        self.timer = 1.35 - (BOSS_HP - self.hp) * 0.12
+        return True
+
+    def _seek(self, tx, ty, speed, dt):
+        dx, dy = tx - self.x, ty - self.y
+        d = math.hypot(dx, dy)
+        if d > 4:
+            self.dx, self.dy = dx / d, dy / d
+            self.angle = math.atan2(dy, dx)
+            self.x += self.dx * speed * dt
+            self.y += self.dy * speed * dt
+
+    def update(self, dt, game):
+        if self.lit > 0:
+            self.lit = max(0.0, self.lit - dt / REVEAL_TIME)
+        if self.hitflash > 0:
+            self.hitflash = max(0.0, self.hitflash - dt * 2.2)
+
+        if self.state == "dead":
+            self.timer -= dt
+            return
+
+        if self.state == "roam":
+            self.timer -= dt
+            if self.timer <= 0:
+                ang = random.uniform(0, math.tau)
+                rad = random.uniform(90, 250)
+                self.tx = clamp(W / 2 + math.cos(ang) * rad, 100, W - 100)
+                self.ty = clamp(H / 2 + math.sin(ang) * rad, 100, H - 100)
+                self.timer = random.uniform(3.0, 5.0)
+            self._seek(self.tx, self.ty, 46.0, dt)
+        elif self.state == "windup":
+            self.timer -= dt
+            ang = math.atan2(self.ty - self.y, self.tx - self.x)
+            self.angle = ang
+            self.dx, self.dy = math.cos(ang), math.sin(ang)
+            if self.timer <= 0:
+                self.state = "charge"
+                self.charge_t = 1.7
+                self.speed = 340.0 + (BOSS_HP - self.hp) * 60.0
+                game.audio.play("roar", 0.9)
+                game.shake = max(game.shake, 5.0)
+        elif self.state == "charge":
+            self.charge_t -= dt
+            self.x += self.dx * self.speed * dt
+            self.y += self.dy * self.speed * dt
+            if random.random() < 0.7:
+                game.particles.append(Particle(
+                    self.x - self.dx * 30 + random.uniform(-18, 18),
+                    self.y - self.dy * 30 + random.uniform(-18, 18),
+                    -self.dx * 70 + random.uniform(-40, 40),
+                    -self.dy * 70 + random.uniform(-40, 40),
+                    random.uniform(0.3, 0.7), 3, (130, 52, 66)))
+            for sp in game.spikes:
+                if sp.alive and dist(self.x, self.y, sp.x, sp.y) < sp.r + self.r * 0.8:
+                    sp.alive = False
+                    sp.hit = 1.0
+                    self.take_hit(game)
+                    break
+            if self.state == "charge" and (dist(self.x, self.y, self.tx, self.ty) < 30
+                                           or self.charge_t <= 0):
+                self.state = "stun"
+                self.timer = 1.1
+        elif self.state == "stun":
+            self.timer -= dt
+            if self.timer <= 0:
+                self.state = "roam"
+                self.timer = 0.0
+
+        self.x = clamp(self.x, 150, W - 150)
+        self.y = clamp(self.y, 140, H - 140)
+
+    def take_hit(self, game):
+        if self.hp <= 0:
+            return
+        self.hp -= 1
+        self.hitflash = 1.0
+        game.score += 100
+        game.audio.play("shatter", 0.9)
+        game.shake = max(game.shake, 8.0)
+        for _ in range(26):
+            ang = random.uniform(0, math.tau)
+            game.particles.append(Particle(
+                self.x, self.y,
+                math.cos(ang) * random.uniform(80, 320),
+                math.sin(ang) * random.uniform(80, 320),
+                random.uniform(0.4, 1.0), 3, (195, 175, 255)))
+        if self.hp <= 0:
+            self.state = "dead"
+            self.timer = 2.6
+            game.on_boss_dead()
+        else:
+            self.state = "stun"
+            self.timer = 2.0
+
+    def draw(self, surf, ox=0, oy=0, t=0.0):
+        a = max(self.lit,
+                0.32 if self.state in ("charge", "windup") else 0.0,
+                self.hitflash)
+        if a <= 0.02:
+            return
+        if self.state == "dead":
+            a *= clamp(self.timer / 2.6, 0.0, 1.0)
+        x, y = self.x + ox, self.y + oy
+        pygame.draw.circle(surf, dim((120, 20, 26), a * 0.10),
+                           (int(x), int(y)), int(self.r * 1.7))
+        dirx, diry = math.cos(self.angle), math.sin(self.angle)
+
+        for sx, sy, sr in reversed(self.segments()):
+            sx += ox
+            sy += oy
+            pygame.draw.circle(surf, dim((16, 8, 11), a), (int(sx), int(sy)), int(sr))
+            pygame.draw.circle(surf, dim((192, 46, 48), a * 0.9), (int(sx), int(sy)), int(sr), 2)
+
+        for side in (-1, 1):
+            fin = [(x + dirx * 10 - diry * side * 20, y + diry * 10 + dirx * side * 20),
+                   (x - dirx * 24 - diry * side * 54, y - diry * 24 + dirx * side * 54),
+                   (x - dirx * 36, y - diry * 36)]
+            pygame.draw.polygon(surf, dim((28, 10, 14), a), fin)
+            pygame.draw.polygon(surf, dim((172, 40, 46), a * 0.7), fin, 1)
+
+        for i in range(max(0, self.hp)):
+            ex = x + dirx * 22 - diry * (i - 1) * 9
+            ey = y + diry * 22 + dirx * (i - 1) * 9
+            pygame.draw.circle(surf, dim((255, 170, 90), a), (int(ex), int(ey)), 3)
+            pygame.draw.circle(surf, dim((255, 232, 170), a), (int(ex), int(ey)), 1)
+
+        if self.state == "windup":
+            pulse = 0.5 + 0.5 * math.sin(t * 14.0)
+            tx, ty = self.tx + ox, self.ty + oy
+            pygame.draw.circle(surf, dim(C_BLOOD, 0.22 + 0.35 * pulse),
+                               (int(tx), int(ty)), 34, 2)
+            pygame.draw.circle(surf, dim(C_BLOOD, 0.10 + 0.20 * pulse),
+                               (int(tx), int(ty)), 12, 1)
+            pygame.draw.line(surf, dim(C_BLOOD, 0.10), (x, y), (tx, ty), 1)
+
+
 class Player:
     def __init__(self, x, y):
         self.x, self.y = x, y
@@ -737,7 +1027,7 @@ class Player:
             reg = REGEN_IDLE
         else:
             reg = REGEN_MOVE
-        self.breath = clamp(self.breath + reg * dt - game.depth * 0.0012 * dt, 0.0, 1.0)
+        self.breath = clamp(self.breath + reg * dt - game.level * 0.0012 * dt, 0.0, 1.0)
 
         # ambient trail
         if speed > 120 and random.random() < 0.55:
@@ -831,9 +1121,10 @@ class Game:
         self.particles = []
         self.texts = []
         self.score = 0.0
-        self.depth = 1
-        self.depth_timer = 0.0
+        self.level = 1
+        self.level_timer = 0.0
         self.death_timer = 0.0
+        self.boss_timer = 0.0
         self.flash_t = 0.0
         self.flash_label = ""
         self.spawn_timer = 0.0
@@ -841,6 +1132,9 @@ class Game:
         self.killer = None
         self.running = True
         self.muted = False
+        self.boss = None
+        self.spikes = []
+        self.hint_t = 0.0
 
     # -- assets ------------------------------------------------------------
     @staticmethod
@@ -875,9 +1169,10 @@ class Game:
         self.state = STATE_PLAY
         self.t = 0.0
         self.score = 0.0
-        self.depth = 1
-        self.depth_timer = 0.0
+        self.level = 1
+        self.level_timer = 0.0
         self.death_timer = 0.0
+        self.boss_timer = 0.0
         self.flash_t = 0.0
         self.bar_flash = 0.0
         self.killer = None
@@ -887,14 +1182,100 @@ class Game:
         self.particles.clear()
         self.texts.clear()
         self.pulses.clear()
-        self.player = Player(W / 2, H / 2)
+        self.boss = None
+        self.spikes = []
+        self._begin_level(1)
+
+    def _begin_level(self, level):
+        self.level = level
+        cfg = LEVELS[level - 1]
+        self.state = STATE_PLAY
         self.rocks = self._make_rocks()
-        self.plankton = []
-        for _ in range(PLANKTON_TARGET):
-            self._spawn_plankton()
+        self.pulses.clear()
+        self.particles.clear()
+        self.texts.clear()
+        self.player = Player(W / 2, H / 2)
         self.hunters = []
-        self._spawn_hunter("listener")
-        self._spawn_hunter("dasher")
+        self.boss = None
+        self.spikes = []
+        self.spawn_timer = 0.0
+
+        quota = BOSS_PLANKTON if cfg["boss"] else cfg["quota"]
+        self.plankton = []
+        for _ in range(quota):
+            self._spawn_plankton()
+
+        if cfg["boss"]:
+            self._make_spikes()
+            bx, by = self._boss_spawn()
+            self.boss = Leviathan(bx, by)
+            self.audio.play("roar", 0.55)
+            self.shake = max(self.shake, 3.0)
+
+        for kind in cfg["hunters"]:
+            self._spawn_hunter(kind)
+
+        self.flash_t = 2.6
+        self.flash_label = "DEPTH %d/5  %s" % (level, cfg["name"])
+        self.hint_t = 7.0 if cfg["boss"] else 0.0
+
+    def _make_spikes(self):
+        angles = (-math.pi / 2, math.pi / 6, 5 * math.pi / 6)
+        for ang in angles:
+            placed = False
+            for attempt in range(46):
+                rad = 185 + attempt * 5
+                x = clamp(W / 2 + math.cos(ang) * rad, 70, W - 70)
+                y = clamp(H / 2 + math.sin(ang) * rad + 10, 70, H - 70)
+                if not self._blocked(x, y, 18):
+                    self.spikes.append(Spike(x, y))
+                    placed = True
+                    break
+            if not placed:
+                x = clamp(W / 2 + math.cos(ang) * 205, 70, W - 70)
+                y = clamp(H / 2 + math.sin(ang) * 205 + 10, 70, H - 70)
+                self.spikes.append(Spike(x, y))
+
+    def _boss_spawn(self):
+        for _ in range(120):
+            x = random.uniform(90, W - 90)
+            y = random.uniform(90, H - 90)
+            if dist(x, y, W / 2, H / 2) < 340:
+                continue
+            if self._blocked(x, y, 50):
+                continue
+            return x, y
+        return W / 2, 110
+
+    def retry_level(self):
+        self.state = STATE_PLAY
+        self.death_timer = 0.0
+        self.killer = None
+        self.shake = 0.0
+        self.bar_flash = 0.0
+        self.hint_t = 0.0
+        self._begin_level(self.level)
+
+    def level_clear(self):
+        if self.state != STATE_PLAY:
+            return
+        self.state = STATE_LEVEL
+        self.level_timer = 2.0
+        bonus = 100 * self.level
+        self.score += bonus
+        self.flash_t = 0.0
+        self.audio.play("depth", 0.8)
+
+    def on_boss_dead(self):
+        self.score += 500
+        self.boss_timer = 2.8
+        self.state = STATE_BOSS_DOWN
+        self.audio.play("win", 0.8)
+        self.shake = max(self.shake, 6.0)
+        if self.score > self.best:
+            self.best = int(self.score)
+            save_best(self.best)
+
 
     def _make_rocks(self):
         rocks = []
@@ -951,7 +1332,7 @@ class Game:
                 continue
             if dist(x, y, self.player.x, self.player.y) < 330:
                 continue
-            scale = min(1.45, 1.0 + 0.055 * (self.depth - 1))
+            scale = min(1.35, 1.0 + 0.06 * (self.level - 1))
             self.hunters.append(Hunter(x, y, kind, scale))
             return
 
@@ -970,6 +1351,8 @@ class Game:
         elif self.state == STATE_PLAY:
             self.emit_pulse()
         elif self.state == STATE_DEAD:
+            self.retry_level()
+        elif self.state == STATE_WIN:
             self.start_run()
 
     def toggle_mute(self):
@@ -1002,6 +1385,10 @@ class Game:
                 random.uniform(0.2, 0.5), 2, C_ECHO))
         for h in self.hunters:
             h.hear(self.player.x, self.player.y)
+        if self.boss is not None and self.boss.hp > 0:
+            if self.boss.hear(self.player.x, self.player.y):
+                self.audio.play("roar", 0.5)
+                self.shake = max(self.shake, 2.6)
 
     # -- update ------------------------------------------------------------
     def update(self, dt, keys):
@@ -1009,16 +1396,33 @@ class Game:
         self.shake = max(0.0, self.shake - dt * 9.0)
         self.flash_t = max(0.0, self.flash_t - dt)
         self.bar_flash = max(0.0, self.bar_flash - dt)
+        self.hint_t = max(0.0, self.hint_t - dt)
         for p in self.pulses:
             p.update(dt)
         if self.state == STATE_PLAY:
             self._update_play(dt, keys)
+        elif self.state == STATE_LEVEL:
+            self.level_timer -= dt
+            for sp in self.spikes:
+                sp.update(dt)
+            if self.level_timer <= 0 and self.level < len(LEVELS):
+                self._begin_level(self.level + 1)
+        elif self.state == STATE_BOSS_DOWN:
+            self.boss_timer -= dt
+            if self.boss is not None:
+                self.boss.update(dt, self)
+            for sp in self.spikes:
+                sp.update(dt)
+            if self.boss_timer <= 0:
+                self.state = STATE_WIN
         elif self.state == STATE_DYING:
             self._update_dying(dt)
         elif self.state == STATE_DEAD:
             for obj in self.rocks + self.plankton + self.hunters:
                 if obj.lit > 0:
                     obj.lit = max(0.0, obj.lit - dt / 10.0)
+            for sp in self.spikes:
+                sp.update(dt)
         self.pulses = [p for p in self.pulses if p.alive()]
         self.particles = [p for p in self.particles if p.update(dt)]
         self.texts = [t for t in self.texts if t.update(dt)]
@@ -1030,22 +1434,14 @@ class Game:
             self.player.dash(self)
 
         self.score += dt
-        self.depth_timer += dt
-        if self.depth_timer >= DEPTH_TIME:
-            self.depth_timer = 0.0
-            self.depth += 1
-            self.score += 25
-            self.audio.play("depth", 0.7)
-            self.shake = max(self.shake, 3.0)
-            self.flash_t = 2.2
-            self.flash_label = "DEPTH %02d" % self.depth
-            self._spawn_hunter()
-            self.texts.append(FloatText("+25 DEPTH", W / 2, H / 2 + 60, C_ECHO, 3, 1.8))
+        cfg = LEVELS[self.level - 1]
 
         for rock in self.rocks:
             rock.update(dt)
         for p in self.plankton:
             p.update(dt)
+        for sp in self.spikes:
+            sp.update(dt)
         self._reveal()
 
         # collect plankton
@@ -1067,17 +1463,23 @@ class Game:
                 keep.append(p)
         self.plankton = keep
 
-        # respawn plankton
-        self.spawn_timer -= dt
-        if self.spawn_timer <= 0 and len(self.plankton) < PLANKTON_TARGET:
-            self.spawn_timer = 0.7 + self.depth * 0.10
-            self._spawn_plankton()
+        if not cfg["boss"] and not self.plankton:
+            self.level_clear()
+            return
 
         # hunters
         for h in self.hunters:
             h.update(dt, self)
             if dist(h.x, h.y, self.player.x, self.player.y) < h.r + self.player.r - 2:
                 self.die(h)
+                return
+
+        # boss
+        if self.boss is not None:
+            self.boss.update(dt, self)
+            if self.boss.state != "dead" and self.boss.hits_player(
+                    self.player.x, self.player.y, self.player.r):
+                self.die(self.boss)
                 return
 
     def _reveal(self):
@@ -1091,6 +1493,12 @@ class Game:
             for obj in self.hunters:
                 if pulse.crossed(obj.x, obj.y, obj.r):
                     obj.lit = 1.0
+            for sp in self.spikes:
+                if pulse.crossed(sp.x, sp.y, sp.r * 0.7):
+                    sp.lit = 1.0
+            if self.boss is not None and self.boss.hp > 0:
+                if pulse.crossed(self.boss.x, self.boss.y, self.boss.r):
+                    self.boss.lit = 1.0
 
     def die(self, killer):
         if self.state != STATE_PLAY:
@@ -1106,6 +1514,10 @@ class Game:
             obj.lit = 1.0
         for obj in self.hunters:
             obj.lit = 1.0
+        for sp in self.spikes:
+            sp.lit = 1.0
+        if self.boss is not None:
+            self.boss.lit = 1.0
         for _ in range(30):
             ang = random.uniform(0, math.tau)
             self.particles.append(Particle(
@@ -1122,6 +1534,10 @@ class Game:
         for obj in self.rocks + self.plankton + self.hunters:
             if obj.lit > 0:
                 obj.lit = max(0.0, obj.lit - dt / 6.0)
+        for sp in self.spikes:
+            sp.update(dt)
+        if self.boss is not None and self.boss.lit > 0:
+            self.boss.lit = max(0.0, self.boss.lit - dt / 6.0)
         if self.death_timer <= 0:
             self.state = STATE_DEAD
 
@@ -1158,23 +1574,33 @@ class Game:
         surf.blit(self.scanlines, (0, 0))
         self._draw_grain(surf)
 
-        if self.state == STATE_PLAY or self.state == STATE_DYING:
+        if self.state == STATE_PLAY or self.state in (STATE_DYING, STATE_LEVEL, STATE_BOSS_DOWN):
             self._draw_hud(surf)
         if self.state == STATE_DYING:
             self._draw_dying(surf)
         elif self.state == STATE_DEAD:
             self._draw_dead(surf)
+        elif self.state == STATE_LEVEL:
+            self._draw_level_clear(surf)
+        elif self.state == STATE_BOSS_DOWN:
+            self._draw_boss_down(surf)
+        elif self.state == STATE_WIN:
+            self._draw_win(surf)
 
     def _draw_world(self, surf, ox, oy):
         for p in self.plankton:
             p.draw(surf, ox, oy, self.t)
         for rock in self.rocks:
             rock.draw(surf, ox, oy)
+        for sp in self.spikes:
+            sp.draw(surf, ox, oy)
+        if self.boss is not None:
+            self.boss.draw(surf, ox, oy, self.t)
         for h in self.hunters:
             h.draw(surf, ox, oy, self.t)
         for p in self.pulses:
             p.draw(surf, ox, oy)
-        if self.state != STATE_DYING:
+        if self.state not in (STATE_DYING, STATE_WIN):
             self.player.draw(surf, ox, oy, self.t)
         for p in self.particles:
             p.draw(surf, ox, oy)
@@ -1185,6 +1611,9 @@ class Game:
             nearest = 9999.0
             if self.hunters:
                 nearest = min(dist(h.x, h.y, self.player.x, self.player.y) for h in self.hunters)
+            if self.boss is not None and self.boss.hp > 0:
+                nearest = min(nearest, dist(self.boss.x, self.boss.y,
+                                            self.player.x, self.player.y) * 0.8)
             if nearest < 300:
                 a = int(clamp(1.0 - nearest / 300.0, 0, 1) * 22)
                 red = pygame.Surface((W, H), pygame.SRCALPHA)
@@ -1192,18 +1621,40 @@ class Game:
                 surf.blit(red, (0, 0))
 
         if self.flash_t > 0:
-            a = clamp(self.flash_t / 2.2, 0, 1)
+            a = clamp(self.flash_t / 2.6, 0, 1)
             img = self.font_h.render(self.flash_label, False, dim(C_ECHO, a))
-            surf.blit(img, (W // 2 - img.get_width() // 2, 140))
+            surf.blit(img, (W // 2 - img.get_width() // 2, 180))
+
+        if self.hint_t > 0 and self.flash_t < 0.6 and self.state == STATE_PLAY:
+            a = clamp(self.hint_t / 1.4, 0, 1) * (0.55 + 0.45 * abs(math.sin(self.t * 1.7)))
+            hint = self.font_s.render("LURE IT INTO THE FANGS", False,
+                                      dim((196, 180, 255), a))
+            surf.blit(hint, (W // 2 - hint.get_width() // 2, 238))
 
     def _draw_hud(self, surf):
-        # score / depth
         s1 = self.font_s.render("SCORE %05d" % int(self.score), False, C_UI)
         surf.blit(s1, (30, 24))
-        s2 = self.font_s.render("DEPTH %02d" % self.depth, False, C_ECHO)
-        surf.blit(s2, (W // 2 - s2.get_width() // 2, 24))
+        s2 = self.font_s.render("DEPTH %d/5" % self.level, False, C_ECHO)
+        surf.blit(s2, (W // 2 - s2.get_width() // 2, 20))
         s3 = self.font_s.render("BEST %05d" % self.best, False, dim(C_UI, 0.55))
         surf.blit(s3, (W - 30 - s3.get_width(), 24))
+
+        cfg = LEVELS[self.level - 1]
+        if cfg["boss"] and self.boss is not None:
+            label = self.font_xs.render("LEVIATHAN", False, dim(C_BLOOD, 0.85))
+            surf.blit(label, (W // 2 - label.get_width() // 2, 46))
+            for i in range(BOSS_HP):
+                px = W // 2 + (i - (BOSS_HP - 1) / 2) * 26
+                pts = [(px, 62), (px + 7, 69), (px, 76), (px - 7, 69)]
+                if i < self.boss.hp:
+                    pygame.draw.polygon(surf, C_BLOOD, pts)
+                else:
+                    pygame.draw.polygon(surf, dim(C_BLOOD, 0.35), pts, 1)
+        else:
+            got = cfg["quota"] - len(self.plankton)
+            obj = self.font_xs.render("PLANKTON %02d/%02d" % (max(0, got), cfg["quota"]),
+                                      False, dim(C_PLANK, 0.8))
+            surf.blit(obj, (W // 2 - obj.get_width() // 2, 48))
 
         # air bar
         bx, by, bw, bh = 34, H - 52, 210, 9
@@ -1255,6 +1706,9 @@ class Game:
         sub = self.font_m.render("THE DARK LISTENS", False, C_ECHO)
         surf.blit(sub, (cx - sub.get_width() // 2, 286))
 
+        tag = self.font_xs.render("FIVE DEPTHS. ONE LEVIATHAN.", False, dim(C_ECHO, 0.55))
+        surf.blit(tag, (cx - tag.get_width() // 2, 334))
+
         press_a = 0.40 + 0.60 * abs(math.sin(self.t * 2.1))
         press = self.font_s.render("PRESS SPACE TO DIVE", False, dim(C_UI, press_a))
         surf.blit(press, (cx - press.get_width() // 2, 378))
@@ -1289,7 +1743,7 @@ class Game:
 
     def _draw_dead(self, surf):
         overlay = pygame.Surface((W, H), pygame.SRCALPHA)
-        overlay.fill((2, 4, 7, 190))
+        overlay.fill((2, 4, 7, 214))
         surf.blit(overlay, (0, 0))
 
         img = self.font_h.render("IT FOUND YOU", False, C_BLOOD)
@@ -1298,17 +1752,72 @@ class Game:
         score = self.font_m.render("SCORE %05d" % int(self.score), False, C_PLAYER)
         surf.blit(score, (W // 2 - score.get_width() // 2, 300))
 
-        dep = self.font_s.render("DEPTH REACHED  %02d" % self.depth, False, C_ECHO)
+        dep = self.font_s.render("DEPTH %d/5 REACHED" % self.level, False, C_ECHO)
         surf.blit(dep, (W // 2 - dep.get_width() // 2, 350))
 
         best = self.font_s.render("BEST %05d" % self.best, False, C_UI)
         surf.blit(best, (W // 2 - best.get_width() // 2, 386))
 
         again_a = 0.40 + 0.60 * abs(math.sin(self.t * 2.1))
-        again = self.font_s.render("SPACE   DIVE AGAIN", False, dim(C_UI, again_a))
+        again = self.font_s.render("SPACE   RETRY DEPTH %d" % self.level, False, dim(C_UI, again_a))
         surf.blit(again, (W // 2 - again.get_width() // 2, 480))
+        restart = self.font_xs.render("R   RESTART RUN", False, dim(C_UI, 0.6))
+        surf.blit(restart, (W // 2 - restart.get_width() // 2, 516))
         quit_line = self.font_xs.render("ESC   QUIT", False, dim(C_UI, 0.45))
-        surf.blit(quit_line, (W // 2 - quit_line.get_width() // 2, 526))
+        surf.blit(quit_line, (W // 2 - quit_line.get_width() // 2, 544))
+
+    def _draw_level_clear(self, surf):
+        overlay = pygame.Surface((W, H), pygame.SRCALPHA)
+        overlay.fill((2, 4, 7, 120))
+        surf.blit(overlay, (0, 0))
+        cfg = LEVELS[self.level - 1]
+
+        img = self.font_h.render("DEPTH %d CLEARED" % self.level, False, C_ECHO)
+        surf.blit(img, (W // 2 - img.get_width() // 2, 260))
+
+        name = self.font_s.render(cfg["name"], False, dim(C_UI, 0.65))
+        surf.blit(name, (W // 2 - name.get_width() // 2, 360))
+
+        bonus = self.font_s.render("+%d PTS" % (100 * self.level), False, dim(C_ECHO, 0.8))
+        surf.blit(bonus, (W // 2 - bonus.get_width() // 2, 398))
+
+        nxt = "DESCENDING..." if self.level < len(LEVELS) - 1 else "SOMETHING IS WAITING"
+        a = 0.4 + 0.6 * abs(math.sin(self.t * 2.4))
+        hint = self.font_xs.render(nxt, False, dim(C_ECHO, a))
+        surf.blit(hint, (W // 2 - hint.get_width() // 2, 462))
+
+    def _draw_boss_down(self, surf):
+        if self.boss_timer > 1.6:
+            return
+        a = clamp((1.6 - self.boss_timer) / 0.7, 0, 1)
+        overlay = pygame.Surface((W, H), pygame.SRCALPHA)
+        overlay.fill((30, 0, 0, int(90 * a)))
+        surf.blit(overlay, (0, 0))
+        img = self.font_h.render("THE LEVIATHAN FALLS", False, dim(C_BLOOD, a))
+        surf.blit(img, (W // 2 - img.get_width() // 2, 300))
+
+    def _draw_win(self, surf):
+        overlay = pygame.Surface((W, H), pygame.SRCALPHA)
+        overlay.fill((2, 4, 7, 200))
+        surf.blit(overlay, (0, 0))
+
+        img = self.font_h.render("THE TRENCH IS SILENT", False, C_PLAYER)
+        surf.blit(img, (W // 2 - img.get_width() // 2, 176))
+
+        sub = self.font_s.render("LEVIATHAN SLAIN - DEPTH 5/5", False, C_ECHO)
+        surf.blit(sub, (W // 2 - sub.get_width() // 2, 268))
+
+        score = self.font_m.render("SCORE %05d" % int(self.score), False, C_PLAYER)
+        surf.blit(score, (W // 2 - score.get_width() // 2, 330))
+
+        best = self.font_s.render("BEST %05d" % self.best, False, C_UI)
+        surf.blit(best, (W // 2 - best.get_width() // 2, 392))
+
+        again_a = 0.40 + 0.60 * abs(math.sin(self.t * 2.1))
+        again = self.font_s.render("SPACE   DIVE AGAIN", False, dim(C_UI, again_a))
+        surf.blit(again, (W // 2 - again.get_width() // 2, 488))
+        quit_line = self.font_xs.render("ESC   QUIT", False, dim(C_UI, 0.45))
+        surf.blit(quit_line, (W // 2 - quit_line.get_width() // 2, 534))
 
     def _draw_grain(self, surf):
         for _ in range(46):
@@ -1370,6 +1879,15 @@ class _KeyState:
         return key in self.pressed
 
 
+def _step(game, seconds, keys=None, pulse_every=0):
+    frames = int(seconds * 60)
+    for i in range(frames):
+        if pulse_every and i % pulse_every == 0:
+            game.emit_pulse()
+        game.update(1 / 60.0, keys or _KeyState())
+        game.draw()
+
+
 def selftest(frames=1800):
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -1377,35 +1895,61 @@ def selftest(frames=1800):
     screen = pygame.display.set_mode((W, H))
     game = Game(screen)
     game.start_run()
-    rng = random.Random(3)
     states = set()
-    max_depth = 1
-    deaths = 0
-    for i in range(frames):
-        states.add(game.state)
-        if game.state == STATE_DEAD:
-            deaths += 1
-            game.start_run()
-        keys = _KeyState()
-        if (i // 90) % 2 == 0:
-            keys = _KeyState((pygame.K_d, pygame.K_w))
-        else:
-            keys = _KeyState((pygame.K_a, pygame.K_s))
-        if i % 180 == 0:
-            game.emit_pulse()
-        if i % 300 == 0:
-            game.player.dash(game)
-        game.update(1 / 60.0, keys)
-        game.draw()
-        max_depth = max(max_depth, game.depth)
-        if i == 700:
-            game.depth = 4
-            game.depth_timer = 0.0
-            for _ in range(5):
-                game._spawn_hunter()
+    rng = random.Random(3)
+
+    # 1. plain play + guaranteed death
+    states.add(game.state)
+    keys = _KeyState((pygame.K_d, pygame.K_w))
+    _step(game, 3.0, keys, pulse_every=120)
+    states.add(game.state)
+    game.hunters[0].x = game.player.x + 4
+    game.hunters[0].y = game.player.y
+    game.update(1 / 60.0, _KeyState())
+    states.add(game.state)
+    _step(game, 2.6)
+    states.add(game.state)
+    assert game.state == STATE_DEAD, "death did not resolve: %s" % game.state
+    dead_level = game.level
+    game.on_space()
+    states.add(game.state)
+    assert game.state == STATE_PLAY and game.level == dead_level, "retry failed"
+
+    # 2. walk through levels 1-4
+    game.start_run()
+    game.hunters.clear()
+    seen_levels = []
+    for lvl in range(1, 5):
+        assert game.level == lvl, "expected level %d, got %d" % (lvl, game.level)
+        assert len(game.plankton) == LEVELS[lvl - 1]["quota"]
+        game.plankton.clear()
+        game.update(1 / 60.0, _KeyState())
+        assert game.state == STATE_LEVEL, "level %d did not clear" % lvl
+        _step(game, 2.1)
+        seen_levels.append(lvl)
+
+    # 3. boss level
+    assert game.level == 5, "boss level not reached: %d" % game.level
+    assert game.boss is not None, "no boss spawned"
+    assert len(game.spikes) == 3, "expected 3 spikes, got %d" % len(game.spikes)
+    assert game.boss.hp == BOSS_HP
+    states.add(game.state)
+    _step(game, 1.0, _KeyState(), pulse_every=40)
+    for _ in range(BOSS_HP):
+        game.boss.take_hit(game)
+    assert game.state == STATE_BOSS_DOWN, "boss did not go down: %s" % game.state
+    _step(game, 3.0)
+    states.add(game.state)
+    assert game.state == STATE_WIN, "win screen not reached: %s" % game.state
+    assert game.best >= int(game.score), "best score not saved"
+
+    # 4. restart from win
+    game.on_space()
+    assert game.state == STATE_PLAY and game.level == 1
+    game.draw()
     pygame.quit()
-    print("selftest ok: frames=%d deaths=%d depth=%d score=%d hunters=%d states=%s"
-          % (frames, deaths, max_depth, int(game.score), len(game.hunters), sorted(states)))
+    print("selftest ok: levels=%s deaths=1 boss_hp=%d score=%d best=%d states=%s"
+          % (seen_levels, BOSS_HP, int(game.score), game.best, sorted(states)))
     return 0
 
 
