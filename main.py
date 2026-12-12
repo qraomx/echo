@@ -23,7 +23,7 @@ import pygame
 # --------------------------------------------------------------------------- #
 W, H = 1280, 720
 FPS = 60
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 C_BG = (3, 5, 8)
 C_ECHO = (92, 232, 214)
@@ -219,21 +219,6 @@ def _to_sound(samples, gain=1.0):
         return None
 
 
-def synth_drone():
-    """Seamless 4 s deep-water drone."""
-    n = SR * 4
-    out = []
-    for i in range(n):
-        t = i / SR
-        s = (0.50 * math.sin(2 * math.pi * 55.0 * t)
-             + 0.27 * math.sin(2 * math.pi * 82.5 * t + 0.4)
-             + 0.16 * math.sin(2 * math.pi * 41.25 * t + 1.2)
-             + 0.05 * math.sin(2 * math.pi * 110.0 * t + 2.1))
-        env = 0.55 + 0.45 * math.sin(2 * math.pi * 0.25 * t)
-        out.append(s * env * 0.22)
-    return _to_sound(out)
-
-
 def synth_ping(vol=0.34):
     """Sonar ping with two baked-in echoes."""
     total = int(SR * 0.95)
@@ -407,7 +392,6 @@ class Audio:
         pygame.mixer.set_num_channels(16)
         try:
             self.sounds = {
-                "drone": synth_drone(),
                 "ping": synth_ping(),
                 "pick": synth_pick(),
                 "heart": synth_heartbeat(),
@@ -420,11 +404,6 @@ class Audio:
                 "shatter": synth_shatter(),
                 "win": synth_win(),
             }
-            drone = self.sounds.get("drone")
-            if drone:
-                ch = pygame.mixer.Channel(0)
-                ch.set_volume(0.55)
-                ch.play(drone, loops=-1)
         except Exception:
             self.ok = False
 
